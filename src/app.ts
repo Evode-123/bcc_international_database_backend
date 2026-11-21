@@ -1,5 +1,6 @@
 import express, { Express, Request, Response, NextFunction } from 'express';
 import cors from 'cors';
+import compression from 'compression';
 import { env } from './config/env';
 import { authRouter } from './routes/auth.routes';
 import { adminUserRouter } from './routes/adminUser.routes';
@@ -70,6 +71,9 @@ export function createApp(): Express {
     app.set('trust proxy', 1);
   }
 
+  // Gzip every JSON response -- the disciples list can be large, and
+  // compressing it makes it several times smaller over the wire.
+  app.use(compression());
   app.use(cors({ origin: env.corsOrigin }));
   app.use(express.json());
 

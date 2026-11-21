@@ -113,6 +113,27 @@ async function getPermissionNamesForRole(roleId: number): Promise<string[]> {
   return grants.map((g) => g.permission.name);
 }
 
+// bcrypt cost. 10 is the library default and still meets current OWASP
+// guidance; 12 costs 4x more CPU per login, which is very noticeable on a
+// free host. Passwords hashed at a higher cost are quietly re-hashed at this
+// cost the next time their owner logs in (see upgradePasswordHash).
+const BCRYPT_ROUNDS = 10;
+
+function upgradePasswordHash(userId: number, plainPassword: string, currentHash: string): void {
+  try {
+    if (bcrypt.getRounds(currentHash) <= BCRYPT_ROUNDS) return;
+  } catch {
+    return;
+  }
+  // Fire-and-forget: the person is already being logged in.
+  void bcrypt
+    .hash(plainPassword, BCRYPT_ROUNDS)
+    .then((hash) =>
+      AppDataSource.getRepository(AdminUser).update({ id: userId }, { passwordHash: hash })
+    )
+    .catch((err) => console.error('[auth] Could not upgrade password hash:', err));
+}
+
 /**
  * Records one row per login attempt, success or failure. Never throws --
  * a logging failure should never block or break the login flow itself.
@@ -155,25 +176,28 @@ export async function login(req: Request, res: Response, next: NextFunction): Pr
     });
 
     if (!user) {
-      await recordLoginAttempt(req, email, false, 'user_not_found');
+      void recordLoginAttempt(req, email, false, 'user_not_found');
       res.status(401).json({ error: 'Invalid email or password' });
       return;
     }
 
     if (!user.isActive) {
-      await recordLoginAttempt(req, email, false, 'account_deactivated');
+      void recordLoginAttempt(req, email, false, 'account_deactivated');
       res.status(401).json({ error: 'Invalid email or password' });
       return;
     }
 
     const passwordMatches = await bcrypt.compare(password, user.passwordHash);
     if (!passwordMatches) {
-      await recordLoginAttempt(req, email, false, 'wrong_password');
+      void recordLoginAttempt(req, email, false, 'wrong_password');
       res.status(401).json({ error: 'Invalid email or password' });
       return;
     }
 
-    await recordLoginAttempt(req, email, true);
+    // Not awaited: writing the log row used to add a full database round
+    // trip to every login. recordLoginAttempt never throws.
+    void recordLoginAttempt(req, email, true);
+    upgradePasswordHash(user.id, password, user.passwordHash);
 
     const token = jwt.sign({ sub: String(user.id) }, env.jwtSecret as string, {
       expiresIn: env.jwtExpiresIn,
@@ -231,7 +255,7 @@ export async function changePassword(
       return;
     }
 
-    const passwordHash = await bcrypt.hash(newPassword, 12);
+    const passwordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
 
     const adminUserRepo = AppDataSource.getRepository(AdminUser);
     await adminUserRepo.update(
@@ -492,7 +516,7 @@ export async function resetPassword(
       return;
     }
 
-    const passwordHash = await bcrypt.hash(newPassword, 12);
+    const passwordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
 
     const adminUserRepo = AppDataSource.getRepository(AdminUser);
     await adminUserRepo.update(

@@ -48,5 +48,15 @@ export const env = {
   // SMTP. Needed on hosts (e.g. Render's free tier) that block SMTP ports.
   brevoApiKey: process.env.BREVO_API_KEY || '',
 
+  // Startup switches (see server.ts / data-source.ts). Both default to ON so
+  // nothing changes until you decide to turn them off on the host:
+  //   DB_SYNC=false   -> don't re-check/alter every table on each start
+  //   RUN_SEED=false  -> don't re-run the roles/permissions seed on each start
+  // Switching both off makes a Render "wake-up" much faster.
+  startup: {
+    dbSync: process.env.DB_SYNC !== 'false',
+    runSeed: process.env.RUN_SEED !== 'false',
+  },
+
   corsOrigin: process.env.CORS_ORIGIN || process.env.CLIENT_URL || '*',
 };

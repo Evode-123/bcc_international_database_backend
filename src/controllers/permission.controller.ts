@@ -4,6 +4,7 @@ import { Role } from '../entities/Role';
 import { Permission } from '../entities/Permission';
 import { RolePermission } from '../entities/RolePermission';
 import { parseIdParam } from '../utils/params.util';
+import { clearPermissionCache } from '../middleware/auth.middleware';
 import { ROLE, ROLE_ORDER, ROLE_LABELS, getRoleLevel, RoleName } from '../utils/roleScope.util';
 
 /**
@@ -145,6 +146,9 @@ export async function setRolePermission(
       await rolePermissionRepo.delete({ id: existingGrant.id });
     }
     // else: already in the desired state, nothing to do.
+
+    // Forget the remembered permissions so this change applies immediately.
+    clearPermissionCache();
 
     res.json({ roleId, permissionId, granted });
   } catch (err) {

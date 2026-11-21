@@ -9,11 +9,19 @@ async function main(): Promise<void> {
   // table, enum, index, and foreign key to match the entity classes in
   // src/entities/ -- this is what gives you "tables are created
   // automatically when the server starts."
-  console.log('[startup] Connecting to PostgreSQL and syncing schema...');
+  const startedAt = Date.now();
+  console.log(
+    `[startup] Connecting to PostgreSQL${env.startup.dbSync ? ' and syncing schema' : ''}...`
+  );
   await AppDataSource.initialize();
-  console.log('[startup] Database schema is up to date.');
+  console.log(`[startup] Database ready (${Date.now() - startedAt} ms).`);
 
-  await runSeed();
+  if (env.startup.runSeed) {
+    await runSeed();
+    console.log(`[startup] Seed finished (${Date.now() - startedAt} ms total).`);
+  } else {
+    console.log('[startup] Seed skipped (RUN_SEED=false).');
+  }
 
   const app = createApp();
 

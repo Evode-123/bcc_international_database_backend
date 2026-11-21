@@ -96,6 +96,18 @@ export function blockIfMustChangePassword(
  * this is what lets you add new roles or change a role's permissions later
  * without touching any controller code.
  */
+// Which permissions a role has barely ever changes, but it used to be read
+// from the database on EVERY request. It is now remembered for a minute and
+// cleared the moment someone ticks/unticks a box on Roles & permissions
+// (see clearPermissionCache, called from permission.controller.ts), so
+// changes there still take effect straight away.
+const PERMISSION_CACHE_TTL_MS = 60_000;
+const permissionCache = new Map<string, { granted: boolean; expires: number }>();
+
+export function clearPermissionCache(): void {
+  permissionCache.clear();
+}
+
 export function requirePermission(permissionName: string) {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     if (!req.user) {
@@ -103,16 +115,26 @@ export function requirePermission(permissionName: string) {
       return;
     }
 
-    const rolePermissionRepo = AppDataSource.getRepository(RolePermission);
-    const grant = await rolePermissionRepo.findOne({
-      where: {
-        roleId: req.user.roleId,
-        permission: { name: permissionName },
-      },
-      relations: { permission: true },
-    });
+    const cacheKey = `${req.user.roleId}:${permissionName}`;
+    const cached = permissionCache.get(cacheKey);
+    let granted: boolean;
 
-    if (!grant) {
+    if (cached && cached.expires > Date.now()) {
+      granted = cached.granted;
+    } else {
+      const rolePermissionRepo = AppDataSource.getRepository(RolePermission);
+      const grant = await rolePermissionRepo.findOne({
+        where: {
+          roleId: req.user.roleId,
+          permission: { name: permissionName },
+        },
+        relations: { permission: true },
+      });
+      granted = !!grant;
+      permissionCache.set(cacheKey, { granted, expires: Date.now() + PERMISSION_CACHE_TTL_MS });
+    }
+
+    if (!granted) {
       res.status(403).json({
         error: `Missing required permission: ${permissionName}`,
       });

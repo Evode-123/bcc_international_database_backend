@@ -47,7 +47,10 @@ export const AppDataSource = new DataSource({
     PasswordResetToken,
   ],
 
-  synchronize: true,
+  // Re-checking every table, index and foreign key is the slowest part of a
+  // cold start. Leave it ON for the deploy that adds new columns, then set
+  // DB_SYNC=false on the host so later wake-ups skip it.
+  synchronize: env.startup.dbSync,
 
   logging: env.nodeEnv === 'development' ? ['error', 'warn'] : ['error'],
 });
