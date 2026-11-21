@@ -6,23 +6,67 @@ import { Center } from '../entities/Center';
 import { Site } from '../entities/Site';
 import { Language } from '../entities/Language';
 import { parseIdParam } from '../utils/params.util';
+import {
+  getUserScope,
+  isCenterInScope,
+  isContinentInScope,
+  isCountryInScope,
+  isGlobalRole,
+  isSiteInScope,
+} from '../utils/roleScope.util';
+
+const OUTSIDE_AREA = 'That location is outside the area you manage.';
+
+function deny(res: Response, message = OUTSIDE_AREA): void {
+  res.status(403).json({ error: message });
+}
 
 /**
- * Returns the full geography hierarchy in one response:
- * every continent → countries → centers → sites.
+ * Returns the geography hierarchy in one response:
+ * continent → countries → centers → sites -- limited to what the caller is
+ * allowed to see (everything for admin/super_admin, one continent for a
+ * Continent Overseer, one country for a Country Overseer, one site for a
+ * Site Coordinator).
  */
-export async function getLocationsTree(_req: Request, res: Response, next: NextFunction) {
+export async function getLocationsTree(req: Request, res: Response, next: NextFunction) {
   try {
     const continentRepo = AppDataSource.getRepository(Continent);
     const languageRepo = AppDataSource.getRepository(Language);
 
-    const [continents, languages] = await Promise.all([
+    const [allContinents, languages] = await Promise.all([
       continentRepo.find({
         relations: { countries: { centers: { sites: true } } },
         order: { name: 'ASC' },
       }),
       languageRepo.find({ order: { name: 'ASC' } }),
     ]);
+
+    const scope = getUserScope(req.user);
+    let continents = allContinents;
+
+    if (scope.level === 'none') {
+      continents = [];
+    } else if (scope.level === 'continent') {
+      continents = allContinents.filter((c) => c.id === scope.id);
+    } else if (scope.level === 'country') {
+      continents = allContinents
+        .map((c) => ({ ...c, countries: c.countries.filter((co) => co.id === scope.id) }))
+        .filter((c) => c.countries.length > 0);
+    } else if (scope.level === 'site') {
+      continents = allContinents
+        .map((c) => ({
+          ...c,
+          countries: c.countries
+            .map((co) => ({
+              ...co,
+              centers: co.centers
+                .map((ce) => ({ ...ce, sites: ce.sites.filter((s) => s.id === scope.id) }))
+                .filter((ce) => ce.sites.length > 0),
+            }))
+            .filter((co) => co.centers.length > 0),
+        }))
+        .filter((c) => c.countries.length > 0);
+    }
 
     res.json({ continents, languages });
   } catch (err) {
@@ -36,6 +80,7 @@ export async function getLocationsTree(_req: Request, res: Response, next: NextF
 
 export async function createContinent(req: Request, res: Response, next: NextFunction) {
   try {
+    if (!isGlobalRole(req.user?.roleName)) return deny(res, 'Only admins can manage continents.');
     const { name } = req.body as { name?: string };
     if (!name?.trim()) {
       res.status(400).json({ error: 'name is required' });
@@ -58,6 +103,7 @@ export async function createContinent(req: Request, res: Response, next: NextFun
 
 export async function updateContinent(req: Request, res: Response, next: NextFunction) {
   try {
+    if (!isGlobalRole(req.user?.roleName)) return deny(res, 'Only admins can manage continents.');
     const id = parseIdParam(req.params.id);
     const { name } = req.body as { name?: string };
     if (!name?.trim()) {
@@ -75,6 +121,7 @@ export async function updateContinent(req: Request, res: Response, next: NextFun
 
 export async function deleteContinent(req: Request, res: Response, next: NextFunction) {
   try {
+    if (!isGlobalRole(req.user?.roleName)) return deny(res, 'Only admins can manage continents.');
     const id = parseIdParam(req.params.id);
     const countryRepo = AppDataSource.getRepository(Country);
     const childCount = await countryRepo.count({ where: { continentId: id } });
@@ -105,6 +152,7 @@ export async function createCountry(req: Request, res: Response, next: NextFunct
       res.status(400).json({ error: 'name and continentId are required' });
       return;
     }
+    if (!isContinentInScope(req.user, continentId)) return deny(res);
 
     const repo = AppDataSource.getRepository(Country);
     const existing = await repo.findOne({ where: { name: name.trim() } });
@@ -124,6 +172,13 @@ export async function updateCountry(req: Request, res: Response, next: NextFunct
   try {
     const id = parseIdParam(req.params.id);
     const { name, continentId } = req.body as { name?: string; continentId?: number };
+
+    // Country overseers cannot rename or move their own country -- that is
+    // for a Continent Overseer or an admin.
+    const level = getUserScope(req.user).level;
+    if (level !== 'global' && level !== 'continent') return deny(res);
+    if (!(await isCountryInScope(req.user, id))) return deny(res);
+    if (continentId && !isContinentInScope(req.user, continentId)) return deny(res);
 
     const repo = AppDataSource.getRepository(Country);
     await repo.update(
@@ -147,6 +202,11 @@ export async function updateCountry(req: Request, res: Response, next: NextFunct
 export async function deleteCountry(req: Request, res: Response, next: NextFunction) {
   try {
     const id = parseIdParam(req.params.id);
+
+    const level = getUserScope(req.user).level;
+    if (level !== 'global' && level !== 'continent') return deny(res);
+    if (!(await isCountryInScope(req.user, id))) return deny(res);
+
     const centerRepo = AppDataSource.getRepository(Center);
     const childCount = await centerRepo.count({ where: { countryId: id } });
 
@@ -181,6 +241,7 @@ export async function createCenter(req: Request, res: Response, next: NextFuncti
       res.status(400).json({ error: 'name and countryId are required' });
       return;
     }
+    if (!(await isCountryInScope(req.user, countryId))) return deny(res);
 
     const centerRepo = AppDataSource.getRepository(Center);
     const existing = await centerRepo.findOne({ where: { name: name.trim(), countryId } });
@@ -216,6 +277,9 @@ export async function updateCenter(req: Request, res: Response, next: NextFuncti
     const id = parseIdParam(req.params.id);
     const { name, countryId } = req.body as { name?: string; countryId?: number };
 
+    if (!(await isCenterInScope(req.user, id))) return deny(res);
+    if (countryId && !(await isCountryInScope(req.user, countryId))) return deny(res);
+
     const centerRepo = AppDataSource.getRepository(Center);
     await centerRepo.update(
       { id },
@@ -247,6 +311,9 @@ export async function updateCenter(req: Request, res: Response, next: NextFuncti
 export async function deleteCenter(req: Request, res: Response, next: NextFunction) {
   try {
     const id = parseIdParam(req.params.id);
+
+    if (!(await isCenterInScope(req.user, id))) return deny(res);
+
     const siteRepo = AppDataSource.getRepository(Site);
 
     const sites = await siteRepo.find({ where: { centerId: id } });
@@ -320,6 +387,7 @@ export async function createSite(req: Request, res: Response, next: NextFunction
       res.status(400).json({ error: 'name and centerId are required' });
       return;
     }
+    if (!(await isCenterInScope(req.user, centerId))) return deny(res);
 
     const repo = AppDataSource.getRepository(Site);
     const existing = await repo.findOne({ where: { name: name.trim(), centerId } });
@@ -342,6 +410,13 @@ export async function updateSite(req: Request, res: Response, next: NextFunction
   try {
     const id = parseIdParam(req.params.id);
     const { name, centerId } = req.body as { name?: string; centerId?: number };
+
+    // A Site Coordinator never manages the site list, even for their own
+    // site -- that belongs to the Country Overseer (isCenterInScope is
+    // false for site-level users, so check the site's center instead).
+    if (getUserScope(req.user).level === 'site') return deny(res);
+    if (!(await isSiteInScope(req.user, id))) return deny(res);
+    if (centerId && !(await isCenterInScope(req.user, centerId))) return deny(res);
 
     const repo = AppDataSource.getRepository(Site);
     await repo.update(
@@ -370,6 +445,10 @@ export async function updateSite(req: Request, res: Response, next: NextFunction
 export async function deleteSite(req: Request, res: Response, next: NextFunction) {
   try {
     const id = parseIdParam(req.params.id);
+
+    if (getUserScope(req.user).level === 'site') return deny(res);
+    if (!(await isSiteInScope(req.user, id))) return deny(res);
+
     const repo = AppDataSource.getRepository(Site);
 
     const site = await repo.findOne({ where: { id } });
@@ -423,6 +502,7 @@ export async function deleteSite(req: Request, res: Response, next: NextFunction
 
 export async function createLanguage(req: Request, res: Response, next: NextFunction) {
   try {
+    if (!isGlobalRole(req.user?.roleName)) return deny(res, 'Only admins can manage languages.');
     const { name } = req.body as { name?: string };
     if (!name?.trim()) {
       res.status(400).json({ error: 'name is required' });
@@ -452,6 +532,7 @@ export async function createLanguage(req: Request, res: Response, next: NextFunc
  */
 export async function deleteLanguage(req: Request, res: Response, next: NextFunction) {
   try {
+    if (!isGlobalRole(req.user?.roleName)) return deny(res, 'Only admins can manage languages.');
     const id = parseIdParam(req.params.id);
     const repo = AppDataSource.getRepository(Language);
     await repo.delete({ id });

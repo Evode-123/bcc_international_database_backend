@@ -8,6 +8,7 @@ import { AdminUser } from '../entities/AdminUser';
 import { env } from '../config/env';
 import { generateTempPassword } from '../utils/password.util';
 import { sendTempPasswordEmail } from './email.service';
+import { ROLE, ROLE_ORDER, RoleName } from '../utils/roleScope.util';
 
 const PERMISSIONS = [
   { name: 'disciple.view', description: 'View disciple records' },
@@ -29,29 +30,54 @@ const PERMISSIONS = [
   },
 ] as const;
 
-const ROLE_PERMISSION_MAP: Record<string, string[]> = {
-  super_admin: PERMISSIONS.map((p) => p.name),
-  // Admins run day-to-day training operations, including keeping the
-  // location tree (centers/sites) up to date -- but they don't create
-  // other admin accounts or touch the permissions matrix itself.
-  admin: PERMISSIONS.filter(
-    (p) => p.name !== 'user.manage' && p.name !== 'role.manage'
-  ).map((p) => p.name),
-  // Teachers are the most restricted: no deleting disciples, no managing
-  // locations, no managing users or roles.
-  teacher: PERMISSIONS.filter(
-    (p) =>
-      p.name !== 'user.manage' &&
-      p.name !== 'role.manage' &&
-      p.name !== 'location.manage' &&
-      p.name !== 'disciple.delete'
-  ).map((p) => p.name),
+const ALL_PERMISSIONS = PERMISSIONS.map((p) => p.name);
+
+// Default grants for the fixed role structure (see utils/roleScope.util.ts).
+// What each role can SEE is decided by its location scope, not by these
+// permissions -- the permissions only decide which actions are allowed
+// inside that scope. All of this can still be adjusted from the Roles &
+// Permissions page; the seed only ever ADDS missing grants, never removes.
+const ROLE_PERMISSION_MAP: Record<RoleName, string[]> = {
+  // Global level
+  [ROLE.SUPER_ADMIN]: ALL_PERMISSIONS,
+  [ROLE.ADMIN]: ALL_PERMISSIONS.filter((p) => p !== 'role.manage'),
+
+  // Continent level -- everything inside their own continent, including
+  // inviting country overseers / site coordinators and managing the
+  // countries, centers and sites of that continent.
+  [ROLE.CONTINENT_OVERSEER]: [
+    'disciple.view',
+    'disciple.create',
+    'disciple.edit',
+    'disciple.delete',
+    'report.generate',
+    'user.manage',
+    'location.manage',
+  ],
+
+  // Country level -- everything inside their own country. They also manage
+  // the country's centers and sites (there is no separate center role).
+  [ROLE.COUNTRY_OVERSEER]: [
+    'disciple.view',
+    'disciple.create',
+    'disciple.edit',
+    'disciple.delete',
+    'report.generate',
+    'user.manage',
+    'location.manage',
+  ],
+
+  // Training site level -- day-to-day work on their own site only.
+  [ROLE.SITE_COORDINATOR]: ['disciple.view', 'disciple.create', 'disciple.edit', 'report.generate'],
 };
 
-const ROLE_DESCRIPTIONS: Record<string, string> = {
-  super_admin: 'Full system access, including managing other admin users',
-  admin: 'Manage disciples, locations, and reports, cannot manage other admin users or roles',
-  teacher: 'View and add disciples, generate reports, cannot delete',
+const ROLE_DESCRIPTIONS: Record<RoleName, string> = {
+  [ROLE.SUPER_ADMIN]: 'Global level: full system access, including managing admins and roles',
+  [ROLE.ADMIN]: 'Global level: manages disciples, users, locations and reports worldwide',
+  [ROLE.CONTINENT_OVERSEER]: 'Continent level: manages everything in the continent they are assigned to',
+  [ROLE.COUNTRY_OVERSEER]:
+    'Country level: manages everything in the country they are assigned to, including its centers',
+  [ROLE.SITE_COORDINATOR]: 'Training site level: manages disciples of their own training site',
 };
 
 const STARTER_LANGUAGES = ['Kinyarwanda', 'English', 'French'];
@@ -85,18 +111,46 @@ export async function runSeed(): Promise<void> {
     }
   }
 
-  // 2. Roles
-  for (const roleName of Object.keys(ROLE_PERMISSION_MAP)) {
+  // 2. Roles (fixed list, in hierarchy order). Descriptions are refreshed
+  //    on every start so renaming one here updates the database too.
+  for (const roleName of ROLE_ORDER) {
     const existing = await roleRepo.findOne({ where: { name: roleName } });
     if (!existing) {
       await roleRepo.save(
         roleRepo.create({ name: roleName, description: ROLE_DESCRIPTIONS[roleName] })
       );
+    } else if (existing.description !== ROLE_DESCRIPTIONS[roleName]) {
+      await roleRepo.update({ id: existing.id }, { description: ROLE_DESCRIPTIONS[roleName] });
+    }
+  }
+
+  // 2b. Retire every role that is not part of the new structure (teacher,
+  //     leader, or any custom role). Their users move to Site Coordinator,
+  //     keeping the site they already had. Role grants are removed with the
+  //     role (ON DELETE CASCADE). Safe to run on every start: once the old
+  //     roles are gone there is nothing left to do.
+  const siteCoordinatorRole = await roleRepo.findOneOrFail({
+    where: { name: ROLE.SITE_COORDINATOR },
+  });
+  const allRoles = await roleRepo.find();
+  for (const legacy of allRoles.filter((r) => !ROLE_ORDER.includes(r.name as RoleName))) {
+    const affected = await adminUserRepo.find({ where: { roleId: legacy.id } });
+    await adminUserRepo.update({ roleId: legacy.id }, { roleId: siteCoordinatorRole.id });
+    await roleRepo.delete({ id: legacy.id });
+
+    console.log(
+      `[seed] Removed old role "${legacy.name}"; moved ${affected.length} user(s) to Site Coordinator.`
+    );
+    for (const u of affected.filter((x) => !x.siteId)) {
+      console.warn(
+        `[seed] ${u.email} has no site assigned, so they cannot see any data until an admin assigns one.`
+      );
     }
   }
 
   // 3. role_permissions junction rows
-  for (const [roleName, permissionNames] of Object.entries(ROLE_PERMISSION_MAP)) {
+  for (const roleName of ROLE_ORDER) {
+    const permissionNames = ROLE_PERMISSION_MAP[roleName];
     const role = await roleRepo.findOneOrFail({ where: { name: roleName } });
 
     for (const permissionName of permissionNames) {
@@ -127,12 +181,12 @@ export async function runSeed(): Promise<void> {
   // 5. Auto-seed the very first super_admin account, only if none exists yet.
   //    createdById stays NULL for this one user -- it has no human creator.
   const existingSuperAdmin = await adminUserRepo.findOne({
-    where: { role: { name: 'super_admin' } },
+    where: { role: { name: ROLE.SUPER_ADMIN } },
     relations: { role: true },
   });
 
   if (!existingSuperAdmin) {
-    const superAdminRole = await roleRepo.findOneOrFail({ where: { name: 'super_admin' } });
+    const superAdminRole = await roleRepo.findOneOrFail({ where: { name: ROLE.SUPER_ADMIN } });
 
     // Generated fresh on every deployment that has no super_admin yet --
     // nobody, including you, needs to know or set this in advance. It only

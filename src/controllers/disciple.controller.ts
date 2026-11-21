@@ -5,19 +5,41 @@ import { Training } from '../entities/Training';
 import { RepeatAttendance } from '../entities/RepeatAttendance';
 import { Site } from '../entities/Site';
 import { parseIdParam } from '../utils/params.util';
-import { isSiteScopedRole } from '../utils/roleScope.util';
+import {
+  NO_LOCATION_MESSAGE,
+  applyScopeToQuery,
+  getUserScope,
+  hasNoAccess,
+  isSiteInScope,
+} from '../utils/roleScope.util';
 
-// Returns the site a site-scoped user (teacher, leader, or any other
-// non-admin role) is locked to, or null for admin/super_admin who see
-// every site. Centralized here so every disciple endpoint below applies
-// exactly the same rule.
+// What each role can reach (see utils/roleScope.util.ts):
+//   super_admin / admin  -> every disciple
+//   continent_overseer   -> disciples of their continent only
+//   country_overseer     -> disciples of their country only
+//   site_coordinator     -> disciples of their own training site only
+// Every endpoint below applies the same rule. Records outside a user's area
+// are reported as a plain 404 so it never confirms they exist elsewhere.
+
+/** Site a Site Coordinator is locked to (null for every other level). */
 function getSiteScope(req: Request): number | null {
-  if (!req.user || !isSiteScopedRole(req.user.roleName)) return null;
-  return req.user.siteId ?? null;
+  const scope = getUserScope(req.user);
+  return scope.level === 'site' ? scope.id : null;
+}
+
+/** Stops overseers/coordinators with no location assigned yet. */
+function rejectIfNoLocation(req: Request, res: Response): boolean {
+  if (hasNoAccess(getUserScope(req.user))) {
+    res.status(403).json({ error: NO_LOCATION_MESSAGE });
+    return true;
+  }
+  return false;
 }
 
 export async function listDisciples(req: Request, res: Response, next: NextFunction) {
   try {
+    if (rejectIfNoLocation(req, res)) return;
+
     const { search, continentId, countryId, centerId, siteId, graduationYear } = req.query as {
       search?: string;
       continentId?: string;
@@ -51,14 +73,12 @@ export async function listDisciples(req: Request, res: Response, next: NextFunct
       );
     }
 
-    // Site-scoped roles (teacher, leader, or any other non-admin role)
-    // never see disciples outside their own site -- this overrides
-    // whatever the client sent for siteId/centerId/countryId/continentId,
-    // so a crafted request can't widen the view beyond their site.
-    const scopedSiteId = getSiteScope(req);
-    if (scopedSiteId) {
-      qb.andWhere('disciple.trainingSiteId = :scopedSiteId', { scopedSiteId });
-    } else if (siteId) {
+    // The user's own area is ALWAYS applied. The filters below only narrow
+    // it further -- asking for a site/country outside your area just
+    // returns nothing, it can never widen the view.
+    applyScopeToQuery(qb, req.user, 'disciple.trainingSiteId');
+
+    if (siteId) {
       qb.andWhere('disciple.trainingSiteId = :siteId', { siteId: parseInt(siteId, 10) });
     } else if (centerId) {
       qb.andWhere('center.id = :centerId', { centerId: parseInt(centerId, 10) });
@@ -102,12 +122,9 @@ export async function getDisciple(req: Request, res: Response, next: NextFunctio
       return;
     }
 
-    // A site-scoped user (teacher, leader, ...) can't view a disciple who
-    // belongs to a different site -- reported as a plain 404 rather than
-    // 403 so it doesn't confirm to them that a disciple with this id
-    // exists elsewhere.
-    const scopedSiteId = getSiteScope(req);
-    if (scopedSiteId && disciple.trainingSiteId !== scopedSiteId) {
+    // Anyone outside this disciple's area gets a plain 404 rather than 403,
+    // so it doesn't confirm that a disciple with this id exists elsewhere.
+    if (!(await isSiteInScope(req.user, disciple.trainingSiteId))) {
       res.status(404).json({ error: 'Disciple not found' });
       return;
     }
@@ -147,6 +164,8 @@ interface CreateDiscipleBody {
 
 export async function createDisciple(req: Request, res: Response, next: NextFunction) {
   try {
+    if (rejectIfNoLocation(req, res)) return;
+
     const body = req.body as CreateDiscipleBody;
 
     if (!body.familyName) {
@@ -154,16 +173,27 @@ export async function createDisciple(req: Request, res: Response, next: NextFunc
       return;
     }
 
-    // Site-scoped users (teacher, leader, ...) can only ever add disciples
-    // to their own site -- their assigned site wins regardless of what was
-    // submitted, so a crafted request can't sneak a disciple into a
-    // different site. Unscoped users (admin/super_admin) must pick one.
+    // Site Coordinators can only ever add disciples to their own site -- it
+    // wins regardless of what was submitted. Overseers and admins choose a
+    // site, but an overseer can only choose one inside their own area.
     const scopedSiteId = getSiteScope(req);
     if (scopedSiteId) {
       body.trainingSiteId = scopedSiteId;
       if (body.training) body.training.trainingSiteId = scopedSiteId;
     } else if (!body.trainingSiteId) {
       res.status(400).json({ error: 'trainingSiteId is required' });
+      return;
+    }
+
+    if (!(await isSiteInScope(req.user, body.trainingSiteId))) {
+      res.status(403).json({ error: 'That training site is outside the area you manage.' });
+      return;
+    }
+    if (
+      body.training?.trainingSiteId &&
+      !(await isSiteInScope(req.user, body.training.trainingSiteId))
+    ) {
+      res.status(403).json({ error: 'That training site is outside the area you manage.' });
       return;
     }
 
@@ -241,6 +271,8 @@ export async function createDisciple(req: Request, res: Response, next: NextFunc
  */
 export async function updateDisciple(req: Request, res: Response, next: NextFunction) {
   try {
+    if (rejectIfNoLocation(req, res)) return;
+
     const id = parseIdParam(req.params.id);
     const body = req.body as Partial<CreateDiscipleBody>;
 
@@ -251,17 +283,29 @@ export async function updateDisciple(req: Request, res: Response, next: NextFunc
       return;
     }
 
-    // A site-scoped user (teacher, leader, ...) can't edit a disciple who
-    // belongs to a different site, and can't move a disciple they DO own
-    // to a different site either -- their site always wins.
+    // Can't edit a disciple outside your area, and can't move one to a site
+    // outside it either. A Site Coordinator's site always wins.
+    if (!(await isSiteInScope(req.user, existing.trainingSiteId))) {
+      res.status(404).json({ error: 'Disciple not found' });
+      return;
+    }
+
     const scopedSiteId = getSiteScope(req);
     if (scopedSiteId) {
-      if (existing.trainingSiteId !== scopedSiteId) {
-        res.status(404).json({ error: 'Disciple not found' });
-        return;
-      }
       body.trainingSiteId = scopedSiteId;
       if (body.training) body.training.trainingSiteId = scopedSiteId;
+    }
+
+    if (body.trainingSiteId && !(await isSiteInScope(req.user, body.trainingSiteId))) {
+      res.status(403).json({ error: 'That training site is outside the area you manage.' });
+      return;
+    }
+    if (
+      body.training?.trainingSiteId &&
+      !(await isSiteInScope(req.user, body.training.trainingSiteId))
+    ) {
+      res.status(403).json({ error: 'That training site is outside the area you manage.' });
+      return;
     }
 
     // If a new trainingSiteId is provided, make sure it actually exists
@@ -366,15 +410,11 @@ export async function deleteDisciple(req: Request, res: Response, next: NextFunc
     const id = parseIdParam(req.params.id);
     const discipleRepo = AppDataSource.getRepository(Disciple);
 
-    // A site-scoped user (teacher, leader, ...) can only delete disciples
-    // that belong to their own site.
-    const scopedSiteId = getSiteScope(req);
-    if (scopedSiteId) {
-      const existing = await discipleRepo.findOne({ where: { id } });
-      if (!existing || existing.trainingSiteId !== scopedSiteId) {
-        res.status(404).json({ error: 'Disciple not found' });
-        return;
-      }
+    // Only disciples inside your own area can be deleted.
+    const existing = await discipleRepo.findOne({ where: { id } });
+    if (!existing || !(await isSiteInScope(req.user, existing.trainingSiteId))) {
+      res.status(404).json({ error: 'Disciple not found' });
+      return;
     }
 
     await discipleRepo.delete({ id });
@@ -398,16 +438,12 @@ export async function addRepeatAttendance(req: Request, res: Response, next: Nex
       return;
     }
 
-    // A site-scoped user can only log repeat attendance for a disciple
-    // who belongs to their own site.
-    const scopedSiteId = getSiteScope(req);
-    if (scopedSiteId) {
-      const discipleRepo = AppDataSource.getRepository(Disciple);
-      const disciple = await discipleRepo.findOne({ where: { id: discipleId } });
-      if (!disciple || disciple.trainingSiteId !== scopedSiteId) {
-        res.status(404).json({ error: 'Disciple not found' });
-        return;
-      }
+    // Only for a disciple inside your own area.
+    const discipleRepo = AppDataSource.getRepository(Disciple);
+    const disciple = await discipleRepo.findOne({ where: { id: discipleId } });
+    if (!disciple || !(await isSiteInScope(req.user, disciple.trainingSiteId))) {
+      res.status(404).json({ error: 'Disciple not found' });
+      return;
     }
 
     const trainingRepo = AppDataSource.getRepository(Training);
@@ -443,48 +479,38 @@ export async function getDashboardStats(req: Request, res: Response, next: NextF
     const trainingRepo = AppDataSource.getRepository(Training);
 
     // Kept in sync with the real dashboard endpoint (dashboard.controller.ts)
-    // even though the frontend currently calls that one instead of this
-    // route -- this route is still live, so it shouldn't leak system-wide
-    // numbers to a site-scoped user if something ever calls it directly.
-    const scopedSiteId = getSiteScope(req);
+    // -- this route is still live, so it must never leak numbers from
+    // outside the caller's area.
+    const totalQb = discipleRepo.createQueryBuilder('d');
+    applyScopeToQuery(totalQb, req.user, 'd.trainingSiteId');
+    const totalDisciples = await totalQb.getCount();
 
-    const totalDisciples = await discipleRepo
-      .createQueryBuilder('d')
-      .where(scopedSiteId ? 'd.trainingSiteId = :scopedSiteId' : '1=1', { scopedSiteId })
-      .getCount();
+    // Training rows joined down the full location chain, limited to the
+    // caller's area. A fresh builder per query, as before.
+    const trainingQB = () => {
+      const qb = trainingRepo
+        .createQueryBuilder('training')
+        .innerJoin('training.trainingSite', 'site')
+        .innerJoin('site.center', 'center')
+        .innerJoin('center.country', 'country')
+        .innerJoin('country.continent', 'continent');
+      applyScopeToQuery(qb, req.user, 'site.id');
+      return qb;
+    };
 
-    // Count distinct continents that have at least one training
-    const continentsWithGraduates = await trainingRepo
-      .createQueryBuilder('training')
-      .innerJoin('training.trainingSite', 'site')
-      .innerJoin('site.center', 'center')
-      .innerJoin('center.country', 'country')
-      .innerJoin('country.continent', 'continent')
-      .where(scopedSiteId ? 'site.id = :scopedSiteId' : '1=1', { scopedSiteId })
+    const continentsWithGraduates = await trainingQB()
       .select('COUNT(DISTINCT continent.id)', 'count')
       .getRawOne();
 
-    const countriesWithGraduates = await trainingRepo
-      .createQueryBuilder('training')
-      .innerJoin('training.trainingSite', 'site')
-      .innerJoin('site.center', 'center')
-      .innerJoin('center.country', 'country')
-      .where(scopedSiteId ? 'site.id = :scopedSiteId' : '1=1', { scopedSiteId })
+    const countriesWithGraduates = await trainingQB()
       .select('COUNT(DISTINCT country.id)', 'count')
       .getRawOne();
 
-    const centersWithGraduates = await trainingRepo
-      .createQueryBuilder('training')
-      .innerJoin('training.trainingSite', 'site')
-      .innerJoin('site.center', 'center')
-      .where(scopedSiteId ? 'site.id = :scopedSiteId' : '1=1', { scopedSiteId })
+    const centersWithGraduates = await trainingQB()
       .select('COUNT(DISTINCT center.id)', 'count')
       .getRawOne();
 
-    const byYearRaw: { graduationYear: number; count: string }[] = await trainingRepo
-      .createQueryBuilder('training')
-      .innerJoin('training.trainingSite', 'site')
-      .where(scopedSiteId ? 'site.id = :scopedSiteId' : '1=1', { scopedSiteId })
+    const byYearRaw: { graduationYear: number; count: string }[] = await trainingQB()
       .select('training.graduationYear', 'graduationYear')
       .addSelect('COUNT(training.id)', 'count')
       .groupBy('training.graduationYear')
@@ -515,17 +541,19 @@ export async function getRepeatAttendanceReport(
 ) {
   try {
     const discipleRepo = AppDataSource.getRepository(Disciple);
-    const scopedSiteId = getSiteScope(req);
 
     const rows: {
       id: number;
       familyName: string;
       otherNames: string | null;
       timesRepeated: string;
-    }[] = await discipleRepo
-      .createQueryBuilder('disciple')
-      .innerJoin('disciple.repeatAttendances', 'repeatAttendance')
-      .where(scopedSiteId ? 'disciple.trainingSiteId = :scopedSiteId' : '1=1', { scopedSiteId })
+    }[] = await (() => {
+      const qb = discipleRepo
+        .createQueryBuilder('disciple')
+        .innerJoin('disciple.repeatAttendances', 'repeatAttendance');
+      applyScopeToQuery(qb, req.user, 'disciple.trainingSiteId');
+      return qb;
+    })()
       .select('disciple.id', 'id')
       .addSelect('disciple.familyName', 'familyName')
       .addSelect('disciple.otherNames', 'otherNames')

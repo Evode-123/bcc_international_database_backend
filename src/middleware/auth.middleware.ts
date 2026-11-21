@@ -59,6 +59,8 @@ export async function requireAuth(
       mustChangePassword: user.mustChangePassword,
       profileCompleted: user.profileCompleted,
       siteId: user.siteId ?? null,
+      countryId: user.countryId ?? null,
+      continentId: user.continentId ?? null,
     };
 
     req.user = authedUser;

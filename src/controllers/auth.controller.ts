@@ -9,13 +9,12 @@ import { RolePermission } from '../entities/RolePermission';
 import { env } from '../config/env';
 import { generateResetToken, hashResetToken } from '../utils/resetToken.util';
 import { sendPasswordResetEmail, sendEmailChangedNotice } from '../services/email.service';
+import { getRoleLevel } from '../utils/roleScope.util';
 
 /**
- * Shapes the site info attached to login/me responses -- null for
- * admin/super_admin (unscoped), populated for every other role so the
- * frontend can lock the location cascade on the disciple forms to this
- * user's own site instead of showing the full continent→country→center→site
- * picker (see roleScope.util.ts for the scoping rule itself).
+ * Shapes the site info attached to login/me responses -- only populated for
+ * a Site Coordinator (the one site their data is locked to). Kept for the
+ * existing frontend; new code should read `scope` below instead.
  */
 function shapeSiteInfo(user: AdminUser) {
   if (!user.site) return null;
@@ -29,6 +28,71 @@ function shapeSiteInfo(user: AdminUser) {
     continentId: user.site.center?.country?.continentId ?? null,
   };
 }
+
+/**
+ * Describes WHAT this user is allowed to see, whatever their role:
+ *   level 'global'    -> super_admin / admin (everything)
+ *   level 'continent' -> continent_overseer  (continentId / continentName)
+ *   level 'country'   -> country_overseer    (countryId / countryName, + continent)
+ *   level 'site'      -> site_coordinator    (site, center, country, continent)
+ *   level 'none'      -> overseer/coordinator with no location assigned yet
+ * The frontend uses this to lock the location pickers to the user's area.
+ * The backend enforces the same limits on every request regardless.
+ */
+function shapeScope(user: AdminUser) {
+  const level = getRoleLevel(user.role.name);
+  const empty = {
+    level,
+    continentId: null as number | null,
+    continentName: null as string | null,
+    countryId: null as number | null,
+    countryName: null as string | null,
+    centerId: null as number | null,
+    centerName: null as string | null,
+    siteId: null as number | null,
+    siteName: null as string | null,
+  };
+
+  if (level === 'site' && user.site) {
+    const center = user.site.center;
+    const country = center?.country;
+    return {
+      ...empty,
+      continentId: country?.continentId ?? null,
+      countryId: country?.id ?? null,
+      countryName: country?.name ?? null,
+      centerId: center?.id ?? null,
+      centerName: center?.name ?? null,
+      siteId: user.site.id,
+      siteName: user.site.name,
+    };
+  }
+
+  if (level === 'country' && user.country) {
+    return {
+      ...empty,
+      continentId: user.country.continentId,
+      continentName: user.country.continent?.name ?? null,
+      countryId: user.country.id,
+      countryName: user.country.name,
+    };
+  }
+
+  if (level === 'continent' && user.continent) {
+    return { ...empty, continentId: user.continent.id, continentName: user.continent.name };
+  }
+
+  // global, or an unassigned overseer/coordinator
+  const assigned = level === 'global';
+  return { ...empty, level: assigned ? 'global' : 'none' };
+}
+
+const AUTH_USER_RELATIONS = {
+  role: true,
+  site: { center: { country: true } },
+  country: { continent: true },
+  continent: true,
+} as const;
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -87,7 +151,7 @@ export async function login(req: Request, res: Response, next: NextFunction): Pr
     const adminUserRepo = AppDataSource.getRepository(AdminUser);
     const user = await adminUserRepo.findOne({
       where: { email },
-      relations: { role: true, site: { center: { country: true } } },
+      relations: AUTH_USER_RELATIONS,
     });
 
     if (!user) {
@@ -135,6 +199,8 @@ export async function login(req: Request, res: Response, next: NextFunction): Pr
         // backend independently enforces the same restriction regardless
         // of what the frontend sends.
         site: shapeSiteInfo(user),
+        // Everything this user may see: global / continent / country / site.
+        scope: shapeScope(user),
         mustChangePassword: user.mustChangePassword,
         profileCompleted: user.profileCompleted,
         createdAt: user.createdAt,
@@ -300,7 +366,7 @@ export async function me(req: Request, res: Response, next: NextFunction): Promi
     const adminUserRepo = AppDataSource.getRepository(AdminUser);
     const user = await adminUserRepo.findOne({
       where: { id: req.user!.id },
-      relations: { role: true, site: { center: { country: true } } },
+      relations: AUTH_USER_RELATIONS,
     });
 
     if (!user) {
@@ -323,6 +389,7 @@ export async function me(req: Request, res: Response, next: NextFunction): Promi
       role: user.role.name,
       permissions,
       site: shapeSiteInfo(user),
+      scope: shapeScope(user),
       mustChangePassword: user.mustChangePassword,
       profileCompleted: user.profileCompleted,
       createdAt: user.createdAt,

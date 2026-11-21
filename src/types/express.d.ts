@@ -5,9 +5,14 @@ export interface AuthenticatedUser {
   roleName: string;
   mustChangePassword: boolean;
   profileCompleted: boolean;
-  // Present (non-null) only for site-scoped roles -- see roleScope.util.ts.
-  // Always null/undefined for admin/super_admin.
+  // The ONE location this user is assigned to, depending on their role
+  // (see utils/roleScope.util.ts). All null for super_admin / admin.
+  //   site_coordinator   -> siteId
+  //   country_overseer   -> countryId
+  //   continent_overseer -> continentId
   siteId?: number | null;
+  countryId?: number | null;
+  continentId?: number | null;
 }
 
 declare global {

@@ -3,15 +3,18 @@ import { AppDataSource } from '../config/data-source';
 import { Disciple } from '../entities/Disciple';
 import { Training } from '../entities/Training';
 import { Site } from '../entities/Site';
-import { isSiteScopedRole } from '../utils/roleScope.util';
+import { Country } from '../entities/Country';
+import { Continent } from '../entities/Continent';
+import { applyScopeToQuery, getUserScope } from '../utils/roleScope.util';
 
 export async function getDashboardStats(req: Request, res: Response, next: NextFunction) {
   try {
-    // Any role other than admin/super_admin (teacher, leader, or any other
-    // role a super_admin creates later) only ever sees stats for their own
-    // site -- never the whole system. See roleScope.util.ts.
-    const siteScopeId: number | null =
-      req.user && isSiteScopedRole(req.user.roleName) ? req.user.siteId ?? null : null;
+    // Every number below is limited to the caller's own area (see
+    // roleScope.util.ts): everything for admin/super_admin, one continent for
+    // a Continent Overseer, one country for a Country Overseer, one site for
+    // a Site Coordinator. Anyone without an assigned location sees zeros.
+    const scope = getUserScope(req.user);
+    const siteScopeId: number | null = scope.level === 'site' ? scope.id : null;
 
     const discipleRepo = AppDataSource.getRepository(Disciple);
     const trainingRepo = AppDataSource.getRepository(Training);
@@ -21,9 +24,7 @@ export async function getDashboardStats(req: Request, res: Response, next: NextF
         .createQueryBuilder(alias)
         .leftJoin(`${alias}.trainingSite`, 'site')
         .leftJoin('site.center', 'center');
-      if (siteScopeId) {
-        qb.where('site.id = :siteId', { siteId: siteScopeId });
-      }
+      applyScopeToQuery(qb, req.user, 'site.id');
       return qb;
     }
 
@@ -33,14 +34,25 @@ export async function getDashboardStats(req: Request, res: Response, next: NextF
         .innerJoin(`${alias}.disciple`, 'd')
         .leftJoin('d.trainingSite', 'site')
         .leftJoin('site.center', 'center');
-      if (siteScopeId) {
-        qb.where('site.id = :siteId', { siteId: siteScopeId });
-      }
+      applyScopeToQuery(qb, req.user, 'site.id');
       return qb;
     }
 
     const currentYear = new Date().getFullYear();
     const fromYear = currentYear - 9;
+
+    // Display-only name of the continent/country an overseer is looking at
+    // (e.g. "Showing stats for Rwanda"). Never used for filtering.
+    const scopedAreaPromise: Promise<{ level: string; id: number | null; name: string | null }> =
+      scope.level === 'country'
+        ? AppDataSource.getRepository(Country)
+            .findOne({ where: { id: scope.id! } })
+            .then((c) => ({ level: 'country', id: scope.id, name: c?.name ?? null }))
+        : scope.level === 'continent'
+          ? AppDataSource.getRepository(Continent)
+              .findOne({ where: { id: scope.id! } })
+              .then((c) => ({ level: 'continent', id: scope.id, name: c?.name ?? null }))
+          : Promise.resolve({ level: scope.level, id: scope.id, name: null });
 
     // Just for display on a site-scoped dashboard -- e.g. "Showing stats
     // for Masoro (ERC)" -- never used for filtering (siteScopeId already
@@ -65,6 +77,7 @@ export async function getDashboardStats(req: Request, res: Response, next: NextF
       centersReachedRaw,
       byAgeGroup,
       scopedSite,
+      scopedArea,
     ] = await Promise.all([
 
       discipleQB().getCount(),
@@ -151,6 +164,7 @@ export async function getDashboardStats(req: Request, res: Response, next: NextF
         .getRawMany(),
 
       scopedSitePromise,
+      scopedAreaPromise,
     ]);
 
     // Fill zeros for missing years so the chart line is continuous
@@ -177,10 +191,13 @@ export async function getDashboardStats(req: Request, res: Response, next: NextF
       totalDisciples,
       currentYear,
       graduatesThisYear: Number(graduatesThisYearRaw?.count ?? 0),
-      // True for any site-scoped role (teacher, leader, ...). The frontend
-      // uses this to swap the "global reach" cards and continent/country
+      // True for a Site Coordinator only. The frontend uses this to swap the "global reach" cards and continent/country
       // charts for a simpler, site-focused layout instead.
       scopedToCenter: siteScopeId !== null,
+      // What this dashboard covers: { level: 'global' | 'continent' |
+      // 'country' | 'site' | 'none', id, name }. For 'site' the details
+      // are in `site` below.
+      scope: scopedArea,
       // Display-only info about the scoped site itself (null for
       // admin/super_admin) -- e.g. for a "Showing stats for Masoro (ERC)"
       // subtitle. Never used for filtering; siteScopeId already did that.

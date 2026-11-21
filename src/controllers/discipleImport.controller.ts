@@ -10,7 +10,12 @@ import { Language } from '../entities/Language';
 import { Disciple, Gender } from '../entities/Disciple';
 import { Training, TrainingMode } from '../entities/Training';
 import { findBestMatches, similarity } from '../utils/stringSimilarity.util';
-import { isSiteScopedRole } from '../utils/roleScope.util';
+import {
+  NO_LOCATION_MESSAGE,
+  getScopedSiteIds,
+  getUserScope,
+  hasNoAccess,
+} from '../utils/roleScope.util';
 
 const GENDERS = ['Male', 'Female'];
 const TRAINING_MODES = ['Online', 'In-person'];
@@ -474,10 +479,10 @@ function resolveRow(
 }
 
 /**
- * Site-scoped users (teacher, leader, ...) can only ever add disciples to
- * their own site -- exactly the rule createDisciple applies. For them the
- * location columns in the file don't matter, so location problems are
- * ignored and the row goes to their own site.
+ * Site Coordinators can only ever add disciples to their own site -- exactly
+ * the rule createDisciple applies. For them the location columns in the file
+ * don't matter, so location problems are ignored and the row goes to their
+ * own site.
  */
 function applySiteScope(row: ResolvedRow, scopedSiteId: number): void {
   row.payload.trainingSiteId = scopedSiteId;
@@ -487,9 +492,32 @@ function applySiteScope(row: ResolvedRow, scopedSiteId: number): void {
   row.status = row.unfixable ? 'invalid' : row.errors.length > 0 ? 'needs_review' : 'ready';
 }
 
-function getSiteScope(req: Request): number | null {
-  if (!req.user || !isSiteScopedRole(req.user.roleName)) return null;
-  return req.user.siteId ?? null;
+/**
+ * Country and Continent Overseers may import for any site inside their own
+ * area. A row whose site resolved to somewhere ELSE is flagged for review
+ * (so the person can pick a site inside their area) instead of being saved.
+ */
+function applyAreaScope(row: ResolvedRow, allowedSiteIds: Set<number>): void {
+  const siteId = row.payload.trainingSiteId;
+  if (siteId && !allowedSiteIds.has(siteId)) {
+    const message = 'This location is outside the area you manage.';
+    row.payload.trainingSiteId = undefined as unknown as typeof row.payload.trainingSiteId;
+    row.resolvedIds.siteId = undefined;
+    row.errors.push(message);
+    row.locationErrors.push(message);
+    row.status = row.unfixable ? 'invalid' : 'needs_review';
+  }
+}
+
+/** Limits one resolved row to the importing user's area. */
+function scopeRow(
+  row: ResolvedRow,
+  req: Request,
+  scopedSiteId: number | null,
+  allowedSiteIds: Set<number> | null
+): void {
+  if (scopedSiteId) applySiteScope(row, scopedSiteId);
+  else if (allowedSiteIds) applyAreaScope(row, allowedSiteIds);
 }
 
 // ─── Old endpoint: read-only preview, small files only ──────────────────────
@@ -516,8 +544,22 @@ export async function parseDiscipleImport(
       return;
     }
 
+    const scope = getUserScope(req.user);
+    if (hasNoAccess(scope)) {
+      res.status(403).json({ error: NO_LOCATION_MESSAGE });
+      return;
+    }
+    const previewSiteId = scope.level === 'site' ? scope.id : null;
+    const previewAllowed = scope.level === 'country' || scope.level === 'continent'
+      ? await getScopedSiteIds(req.user)
+      : null;
+
     const ref = await loadReferenceData();
-    const results = read.rows.map((raw, index) => resolveRow(raw, index, ref));
+    const results = read.rows.map((raw, index) => {
+      const row = resolveRow(raw, index, ref);
+      scopeRow(row, req, previewSiteId, previewAllowed);
+      return row;
+    });
 
     res.json({
       totalRows: results.length,
@@ -653,12 +695,22 @@ export async function commitDiscipleImport(
       return;
     }
 
+    const scope = getUserScope(req.user);
+    if (hasNoAccess(scope)) {
+      res.status(403).json({ error: NO_LOCATION_MESSAGE });
+      return;
+    }
+    const scopedSiteId = scope.level === 'site' ? scope.id : null;
+    const allowedSiteIds =
+      scope.level === 'country' || scope.level === 'continent'
+        ? await getScopedSiteIds(req.user)
+        : null;
+
     const ref = await loadReferenceData();
-    const scopedSiteId = getSiteScope(req);
 
     const resolved = read.rows.map((raw, index) => {
       const row = resolveRow(raw, index, ref);
-      if (scopedSiteId) applySiteScope(row, scopedSiteId);
+      scopeRow(row, req, scopedSiteId, allowedSiteIds);
       return row;
     });
 

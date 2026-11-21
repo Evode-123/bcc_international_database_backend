@@ -12,6 +12,8 @@ import {
 import { Role } from './Role';
 import { Disciple } from './Disciple';
 import { Site } from './Site';
+import { Country } from './Country';
+import { Continent } from './Continent';
 
 @Entity('admin_users')
 export class AdminUser {
@@ -39,11 +41,12 @@ export class AdminUser {
   @JoinColumn({ name: 'role_id' })
   role!: Role;
 
-  // Only set for "site-scoped" roles (i.e. any role other than admin/
-  // super_admin -- see utils/roleScope.util.ts). Ties this user to exactly
-  // one Site, so their view of disciples/dashboard/reports can be
-  // restricted to that site instead of the whole system. Always NULL for
-  // admin/super_admin, who see everything.
+  // ---- Where this user works (see utils/roleScope.util.ts) ----
+  // Exactly ONE of these is set, matching the role:
+  //   site_coordinator   -> siteId
+  //   country_overseer   -> countryId
+  //   continent_overseer -> continentId
+  // Always NULL for admin / super_admin, who see everything.
   @Column({ name: 'site_id', nullable: true })
   @Index()
   siteId?: number | null;
@@ -51,6 +54,22 @@ export class AdminUser {
   @ManyToOne(() => Site, { nullable: true })
   @JoinColumn({ name: 'site_id' })
   site?: Site | null;
+
+  @Column({ name: 'country_id', nullable: true })
+  @Index()
+  countryId?: number | null;
+
+  @ManyToOne(() => Country, { nullable: true })
+  @JoinColumn({ name: 'country_id' })
+  country?: Country | null;
+
+  @Column({ name: 'continent_id', nullable: true })
+  @Index()
+  continentId?: number | null;
+
+  @ManyToOne(() => Continent, { nullable: true })
+  @JoinColumn({ name: 'continent_id' })
+  continent?: Continent | null;
 
   @Column({ name: 'must_change_password', type: 'boolean', default: true })
   mustChangePassword!: boolean;

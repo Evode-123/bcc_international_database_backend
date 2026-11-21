@@ -4,6 +4,7 @@ import { Role } from '../entities/Role';
 import { Permission } from '../entities/Permission';
 import { RolePermission } from '../entities/RolePermission';
 import { parseIdParam } from '../utils/params.util';
+import { ROLE, ROLE_ORDER, ROLE_LABELS, getRoleLevel, RoleName } from '../utils/roleScope.util';
 
 /**
  * Returns every role and every permission, plus which (role, permission)
@@ -34,10 +35,15 @@ export async function getPermissionsMatrix(
       rolePermissionRepo.find(),
     ]);
 
-    const isSuperAdmin = req.user?.roleName === 'super_admin';
-    const visibleRoles = isSuperAdmin
-      ? allRoles
-      : allRoles.filter((r) => r.name !== 'super_admin');
+    const isSuperAdmin = req.user?.roleName === ROLE.SUPER_ADMIN;
+    // Columns follow the hierarchy (Super Admin -> Admin -> Continent ->
+    // Country -> Site), not creation order.
+    const visibleRoles = allRoles
+      .filter((r) => isSuperAdmin || r.name !== ROLE.SUPER_ADMIN)
+      .sort(
+        (a, b) =>
+          ROLE_ORDER.indexOf(a.name as RoleName) - ROLE_ORDER.indexOf(b.name as RoleName)
+      );
     const visibleRoleIds = new Set(visibleRoles.map((r) => r.id));
 
     // Drop any grant rows that belong to a role the requester can't even
@@ -46,7 +52,15 @@ export async function getPermissionsMatrix(
     const visibleGrants = allGrants.filter((g) => visibleRoleIds.has(g.roleId));
 
     res.json({
-      roles: visibleRoles.map((r) => ({ id: r.id, name: r.name, description: r.description })),
+      roles: visibleRoles.map((r) => ({
+        id: r.id,
+        name: r.name,
+        // Friendly column title, e.g. "Country Overseer"
+        label: ROLE_LABELS[r.name as RoleName] ?? r.name,
+        // 'global' | 'continent' | 'country' | 'site' -- what the role can see
+        level: getRoleLevel(r.name),
+        description: r.description,
+      })),
       permissions: permissions.map((p) => ({
         id: p.id,
         name: p.name,
@@ -101,9 +115,22 @@ export async function setRolePermission(
     // Super Admin column from non-Super-Admins above, but this is what
     // stops a crafted direct request (bypassing the UI entirely) from
     // still being able to add or remove a permission on that role.
-    if (role.name === 'super_admin' && req.user!.roleName !== 'super_admin') {
+    if (role.name === ROLE.SUPER_ADMIN && req.user!.roleName !== ROLE.SUPER_ADMIN) {
       res.status(403).json({
         error: 'Only a Super Admin can change permissions for the Super Admin role',
+      });
+      return;
+    }
+
+    // Lock-out protection: the Super Admin must always be able to open this
+    // page and manage users.
+    if (
+      role.name === ROLE.SUPER_ADMIN &&
+      !granted &&
+      (permission.name === 'role.manage' || permission.name === 'user.manage')
+    ) {
+      res.status(400).json({
+        error: `The Super Admin role must always keep "${permission.name}".`,
       });
       return;
     }
@@ -126,38 +153,19 @@ export async function setRolePermission(
 }
 
 /**
- * Creates a new role with zero permissions granted -- matching the
- * "New role" button in the mockup, which starts blank and lets the
- * super_admin check on only what that role needs.
+ * Roles are FIXED (Super Admin, Admin, Continent Overseer, Country Overseer,
+ * Site Coordinator). What a role can see is decided by its name -- global,
+ * one continent, one country or one site -- so a role invented at runtime
+ * would have no scope. This endpoint stays so old clients get a clear
+ * message instead of a 404; the "+ New role" button should be removed from
+ * the frontend.
  */
-export async function createRole(req: Request, res: Response, next: NextFunction): Promise<void> {
+export async function createRole(_req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { name, description } = req.body as { name?: string; description?: string };
-
-    if (!name || !name.trim()) {
-      res.status(400).json({ error: 'name is required' });
-      return;
-    }
-
-    const trimmedName = name.trim();
-
-    // Belt-and-braces alongside the unique-name check below: stops anyone
-    // who isn't already a Super Admin from naming a brand-new role
-    // "super_admin" to sneak around the restrictions above.
-    if (trimmedName.toLowerCase() === 'super_admin' && req.user!.roleName !== 'super_admin') {
-      res.status(403).json({ error: 'Only a Super Admin can create a role named "super_admin"' });
-      return;
-    }
-
-    const roleRepo = AppDataSource.getRepository(Role);
-    const existing = await roleRepo.findOne({ where: { name: trimmedName } });
-    if (existing) {
-      res.status(409).json({ error: 'A role with this name already exists' });
-      return;
-    }
-
-    const role = await roleRepo.save(roleRepo.create({ name: trimmedName, description }));
-    res.status(201).json(role);
+    res.status(403).json({
+      error:
+        'Roles are fixed: Super Admin, Admin, Continent Overseer, Country Overseer and Site Coordinator. You can change what each role is allowed to do, but new roles cannot be created.',
+    });
   } catch (err) {
     next(err);
   }

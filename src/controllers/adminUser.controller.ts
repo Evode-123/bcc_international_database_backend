@@ -4,10 +4,151 @@ import { AppDataSource } from '../config/data-source';
 import { AdminUser } from '../entities/AdminUser';
 import { Role } from '../entities/Role';
 import { Site } from '../entities/Site';
+import { Country } from '../entities/Country';
+import { Continent } from '../entities/Continent';
 import { generateTempPassword } from '../utils/password.util';
 import { sendTempPasswordEmail } from '../services/email.service';
 import { parseIdParam } from '../utils/params.util';
-import { isSiteScopedRole } from '../utils/roleScope.util';
+import {
+  ROLE,
+  ScopeLevel,
+  canAssignRole,
+  getRoleLevel,
+  getRoleRank,
+  getUserScope,
+  isContinentInScope,
+  isCountryInScope,
+  isSiteInScope,
+} from '../utils/roleScope.util';
+
+// ---------------------------------------------------------------------------
+// Who can manage whom
+//
+//   super_admin         -> everybody
+//   admin               -> everybody except super_admin
+//   continent_overseer  -> country overseers + site coordinators inside THEIR continent
+//   country_overseer    -> site coordinators inside THEIR country
+//   site_coordinator    -> nobody
+// ---------------------------------------------------------------------------
+
+type UserWithLocation = AdminUser & { role: Role };
+
+/** Where a user actually works, worked out from whichever location they have. */
+function resolveUserLocation(u: AdminUser) {
+  const siteCountry = u.site?.center?.country;
+  return {
+    siteId: u.siteId ?? null,
+    countryId: siteCountry?.id ?? u.countryId ?? null,
+    continentId: siteCountry?.continentId ?? u.country?.continentId ?? u.continentId ?? null,
+  };
+}
+
+/** Can the person making the request manage this particular account? */
+function canManageUser(actor: NonNullable<Request['user']>, target: UserWithLocation): boolean {
+  if (actor.roleName === ROLE.SUPER_ADMIN) return true;
+  if (actor.roleName === ROLE.ADMIN) return target.role.name !== ROLE.SUPER_ADMIN;
+
+  // Overseers: only people strictly below them, inside their own area.
+  if (getRoleRank(target.role.name) >= getRoleRank(actor.roleName)) return false;
+
+  const scope = getUserScope(actor);
+  const loc = resolveUserLocation(target);
+  if (scope.level === 'continent') return loc.continentId === scope.id;
+  if (scope.level === 'country') return loc.countryId === scope.id;
+  return false;
+}
+
+interface Assignment {
+  siteId: number | null;
+  countryId: number | null;
+  continentId: number | null;
+}
+
+type AssignmentResult = { ok: true; value: Assignment } | { ok: false; error: string };
+
+function toId(v: number | string | null | undefined): number | null {
+  if (v === null || v === undefined || v === '') return null;
+  const n = typeof v === 'string' ? parseInt(v, 10) : v;
+  return n && !Number.isNaN(n) ? n : null;
+}
+
+const LEVEL_PROMPT: Record<Exclude<ScopeLevel, 'global' | 'none'>, string> = {
+  site: 'training site',
+  country: 'country',
+  continent: 'continent',
+};
+
+/**
+ * Works out which ONE location a role needs and checks it exists and lies
+ * inside the area the actor manages:
+ *   site_coordinator   -> siteId
+ *   country_overseer   -> countryId
+ *   continent_overseer -> continentId
+ *   admin / super_admin -> no location (everything is cleared)
+ *
+ * `fallback` is the user's existing assignment (used when changing a role
+ * without re-sending the location).
+ */
+async function resolveAssignment(
+  actor: NonNullable<Request['user']>,
+  roleName: string,
+  body: { siteId?: number | string; countryId?: number | string; continentId?: number | string },
+  fallback?: Assignment
+): Promise<AssignmentResult> {
+  const level = getRoleLevel(roleName);
+  const none: Assignment = { siteId: null, countryId: null, continentId: null };
+
+  if (level === 'global') return { ok: true, value: none };
+  if (level === 'none') return { ok: false, error: `Unknown role: ${roleName}` };
+
+  const prompt = (what: string) => ({
+    ok: false as const,
+    error: `Please select the ${what} this ${roleName.replace(/_/g, ' ')} belongs to.`,
+  });
+
+  if (level === 'site') {
+    const siteId = toId(body.siteId) ?? fallback?.siteId ?? null;
+    if (!siteId) return prompt(LEVEL_PROMPT.site);
+    const site = await AppDataSource.getRepository(Site).findOne({ where: { id: siteId } });
+    if (!site) return { ok: false, error: 'siteId does not match any existing site' };
+    if (!(await isSiteInScope(actor, siteId))) {
+      return { ok: false, error: 'That site is outside the area you manage.' };
+    }
+    return { ok: true, value: { ...none, siteId } };
+  }
+
+  if (level === 'country') {
+    const countryId = toId(body.countryId) ?? fallback?.countryId ?? null;
+    if (!countryId) return prompt(LEVEL_PROMPT.country);
+    const country = await AppDataSource.getRepository(Country).findOne({
+      where: { id: countryId },
+    });
+    if (!country) return { ok: false, error: 'countryId does not match any existing country' };
+    if (!(await isCountryInScope(actor, countryId))) {
+      return { ok: false, error: 'That country is outside the area you manage.' };
+    }
+    return { ok: true, value: { ...none, countryId } };
+  }
+
+  // continent
+  const continentId = toId(body.continentId) ?? fallback?.continentId ?? null;
+  if (!continentId) return prompt(LEVEL_PROMPT.continent);
+  const continent = await AppDataSource.getRepository(Continent).findOne({
+    where: { id: continentId },
+  });
+  if (!continent) return { ok: false, error: 'continentId does not match any existing continent' };
+  if (!isContinentInScope(actor, continentId)) {
+    return { ok: false, error: 'That continent is outside the area you manage.' };
+  }
+  return { ok: true, value: { ...none, continentId } };
+}
+
+const USER_RELATIONS = {
+  role: true,
+  site: { center: { country: true } },
+  country: true,
+  continent: true,
+} as const;
 
 export async function listAdminUsers(
   req: Request,
@@ -15,35 +156,42 @@ export async function listAdminUsers(
   next: NextFunction
 ): Promise<void> {
   try {
+    const actor = req.user!;
     const adminUserRepo = AppDataSource.getRepository(AdminUser);
-    const users = await adminUserRepo.find({
-      relations: { role: true, site: { center: true } },
+    const users = (await adminUserRepo.find({
+      relations: USER_RELATIONS,
       order: { createdAt: 'DESC' },
-    });
+    })) as UserWithLocation[];
 
-    // Super Admin accounts are only visible to other Super Admins. Someone
-    // with just "user.manage" (e.g. a regular admin) can invite and manage
-    // ordinary admin/teacher accounts, but should never even learn that a
-    // Super Admin account exists on this system, let alone act on it.
-    const isSuperAdmin = req.user!.roleName === 'super_admin';
-    const visibleUsers = isSuperAdmin
-      ? users
-      : users.filter((u) => u.role.name !== 'super_admin');
+    // Everybody sees themselves; otherwise only the accounts they are
+    // allowed to manage. (Super Admin accounts stay invisible to everyone
+    // except other Super Admins, as before.)
+    const visibleUsers = users.filter((u) => u.id === actor.id || canManageUser(actor, u));
 
     res.json(
-      visibleUsers.map((u) => ({
-        id: u.id,
-        fullName: u.fullName,
-        email: u.email,
-        role: u.role.name,
-        isActive: u.isActive,
-        mustChangePassword: u.mustChangePassword,
-        profileCompleted: u.profileCompleted,
-        createdAt: u.createdAt,
-        siteId: u.siteId ?? null,
-        siteName: u.site?.name ?? null,
-        centerName: u.site?.center?.name ?? null,
-      }))
+      visibleUsers.map((u) => {
+        const loc = resolveUserLocation(u);
+        return {
+          id: u.id,
+          fullName: u.fullName,
+          email: u.email,
+          role: u.role.name,
+          scopeLevel: getRoleLevel(u.role.name),
+          isActive: u.isActive,
+          mustChangePassword: u.mustChangePassword,
+          profileCompleted: u.profileCompleted,
+          createdAt: u.createdAt,
+          siteId: loc.siteId,
+          siteName: u.site?.name ?? null,
+          centerName: u.site?.center?.name ?? null,
+          countryId: loc.countryId,
+          countryName: u.site?.center?.country?.name ?? u.country?.name ?? null,
+          continentId: loc.continentId,
+          continentName: u.continent?.name ?? u.country?.continent?.name ?? null,
+          // Tells the frontend whether to show the action buttons on this row.
+          canManage: u.id !== actor.id && canManageUser(actor, u),
+        };
+      })
     );
   } catch (err) {
     next(err);
@@ -56,11 +204,14 @@ export async function inviteAdminUser(
   next: NextFunction
 ): Promise<void> {
   try {
-    const { fullName, email, roleName, siteId } = req.body as {
+    const actor = req.user!;
+    const { fullName, email, roleName, siteId, countryId, continentId } = req.body as {
       fullName?: string;
       email?: string;
       roleName?: string;
       siteId?: number | string;
+      countryId?: number | string;
+      continentId?: number | string;
     };
 
     if (!email || !roleName) {
@@ -75,36 +226,17 @@ export async function inviteAdminUser(
       return;
     }
 
-    // Belt-and-braces: the "Invite user" dropdown on the frontend already
-    // never offers "super_admin" as an option to non-Super-Admins (see
-    // lookup.controller.ts's getRoles), but this stops a direct API call
-    // from bypassing that and minting a new Super Admin account anyway.
-    if (role.name === 'super_admin' && req.user!.roleName !== 'super_admin') {
-      res.status(403).json({ error: 'Only a Super Admin can create another Super Admin account' });
+    // Enforced here as well as in the role picker (see getRoles): you can
+    // only hand out roles below your own.
+    if (!canAssignRole(actor.roleName, role.name)) {
+      res.status(403).json({ error: 'You are not allowed to assign this role.' });
       return;
     }
 
-    // Any role other than admin/super_admin is tied to exactly one site --
-    // that's what scopes their view of disciples/dashboard/reports down to
-    // just that site instead of the whole system (see roleScope.util.ts
-    // and the site-scoping in disciple.controller.ts / dashboard.controller.ts).
-    let resolvedSiteId: number | null = null;
-    if (isSiteScopedRole(role.name)) {
-      const parsedSiteId = typeof siteId === 'string' ? parseInt(siteId, 10) : siteId;
-      if (!parsedSiteId || Number.isNaN(parsedSiteId)) {
-        res.status(400).json({
-          error: `Please select the site this ${role.name} belongs to.`,
-        });
-        return;
-      }
-
-      const siteRepo = AppDataSource.getRepository(Site);
-      const site = await siteRepo.findOne({ where: { id: parsedSiteId } });
-      if (!site) {
-        res.status(400).json({ error: 'siteId does not match any existing site' });
-        return;
-      }
-      resolvedSiteId = site.id;
+    const assignment = await resolveAssignment(actor, role.name, { siteId, countryId, continentId });
+    if (!assignment.ok) {
+      res.status(400).json({ error: assignment.error });
+      return;
     }
 
     const adminUserRepo = AppDataSource.getRepository(AdminUser);
@@ -123,12 +255,13 @@ export async function inviteAdminUser(
         email,
         passwordHash,
         roleId: role.id,
-        // Null for admin/super_admin -- only ever set for site-scoped roles.
-        siteId: resolvedSiteId,
+        siteId: assignment.value.siteId,
+        countryId: assignment.value.countryId,
+        continentId: assignment.value.continentId,
         mustChangePassword: true,
         profileCompleted: false,
         isActive: true,
-        createdById: req.user!.id,
+        createdById: actor.id,
       })
     );
 
@@ -139,6 +272,8 @@ export async function inviteAdminUser(
       email: newUser.email,
       role: role.name,
       siteId: newUser.siteId ?? null,
+      countryId: newUser.countryId ?? null,
+      continentId: newUser.continentId ?? null,
       message: 'Invite sent. The user will receive their temporary password by email.',
     });
   } catch (err) {
@@ -152,6 +287,7 @@ export async function setAdminUserActive(
   next: NextFunction
 ): Promise<void> {
   try {
+    const actor = req.user!;
     const userId = parseIdParam(req.params.id);
     const { isActive } = req.body as { isActive?: boolean };
 
@@ -160,28 +296,26 @@ export async function setAdminUserActive(
       return;
     }
 
-    if (userId === req.user!.id && !isActive) {
+    if (userId === actor.id && !isActive) {
       res.status(400).json({ error: 'You cannot deactivate your own account' });
       return;
     }
 
     const adminUserRepo = AppDataSource.getRepository(AdminUser);
-    const target = await adminUserRepo.findOne({
+    const target = (await adminUserRepo.findOne({
       where: { id: userId },
-      relations: { role: true },
-    });
+      relations: USER_RELATIONS,
+    })) as UserWithLocation | null;
 
     if (!target) {
       res.status(404).json({ error: 'User not found' });
       return;
     }
 
-    // A non-Super-Admin should never be able to activate/deactivate a
-    // Super Admin account, even by guessing/crafting the request directly --
-    // the frontend already hides this action for that row, this is the
-    // enforcement that actually matters.
-    if (target.role.name === 'super_admin' && req.user!.roleName !== 'super_admin') {
-      res.status(403).json({ error: 'Only a Super Admin can manage another Super Admin account' });
+    // The real enforcement (the frontend only hides the buttons): you can
+    // only activate/deactivate accounts below you and inside your area.
+    if (!canManageUser(actor, target)) {
+      res.status(403).json({ error: 'You are not allowed to manage this account.' });
       return;
     }
 
@@ -200,11 +334,22 @@ export async function updateAdminUserRole(
   next: NextFunction
 ): Promise<void> {
   try {
+    const actor = req.user!;
     const userId = parseIdParam(req.params.id);
-    const { roleName, siteId } = req.body as { roleName?: string; siteId?: number | string };
+    const { roleName, siteId, countryId, continentId } = req.body as {
+      roleName?: string;
+      siteId?: number | string;
+      countryId?: number | string;
+      continentId?: number | string;
+    };
 
     if (!roleName) {
       res.status(400).json({ error: 'roleName is required' });
+      return;
+    }
+
+    if (userId === actor.id) {
+      res.status(400).json({ error: 'You cannot change your own role' });
       return;
     }
 
@@ -215,62 +360,59 @@ export async function updateAdminUserRole(
       return;
     }
 
-    const isSuperAdmin = req.user!.roleName === 'super_admin';
-
-    // Nobody except a Super Admin can hand out the Super Admin role to
-    // someone else -- that would otherwise be a privilege-escalation path
-    // for any admin with plain "user.manage".
-    if (role.name === 'super_admin' && !isSuperAdmin) {
-      res.status(403).json({ error: 'Only a Super Admin can promote a user to Super Admin' });
+    // Nobody can hand out a role at or above their own level (this is what
+    // stops an admin minting a Super Admin, or an overseer promoting
+    // someone to their own level).
+    if (!canAssignRole(actor.roleName, role.name)) {
+      res.status(403).json({ error: 'You are not allowed to assign this role.' });
       return;
     }
 
     const adminUserRepo = AppDataSource.getRepository(AdminUser);
-    const target = await adminUserRepo.findOne({
+    const target = (await adminUserRepo.findOne({
       where: { id: userId },
-      relations: { role: true },
-    });
+      relations: USER_RELATIONS,
+    })) as UserWithLocation | null;
 
     if (!target) {
       res.status(404).json({ error: 'User not found' });
       return;
     }
 
-    // And nobody except a Super Admin can change what role an EXISTING
-    // Super Admin has, for the same reason.
-    if (target.role.name === 'super_admin' && !isSuperAdmin) {
-      res.status(403).json({ error: "Only a Super Admin can change another Super Admin's role" });
+    if (!canManageUser(actor, target)) {
+      res.status(403).json({ error: 'You are not allowed to manage this account.' });
       return;
     }
 
-    // Moving INTO a site-scoped role (teacher, leader, or any other
-    // non-admin role) requires a site -- either a new one sent with this
-    // request, or the one the user already had. Moving OUT of a
-    // site-scoped role (e.g. promoted to admin) always clears siteId, so a
-    // stale site assignment never lingers on an account that shouldn't be
-    // scoped anymore.
-    let resolvedSiteId: number | null = null;
-    if (isSiteScopedRole(role.name)) {
-      const parsedSiteId = typeof siteId === 'string' ? parseInt(siteId, 10) : siteId;
-      const effectiveSiteId = parsedSiteId || target.siteId || null;
-
-      if (!effectiveSiteId) {
-        res.status(400).json({ error: `Please select the site this ${role.name} belongs to.` });
-        return;
+    // Moving INTO a located role needs a location (a new one in this
+    // request, or the one the user already has for that level). Moving
+    // to any other role clears the old location so nothing stale lingers.
+    const assignment = await resolveAssignment(
+      actor,
+      role.name,
+      { siteId, countryId, continentId },
+      {
+        siteId: target.siteId ?? null,
+        countryId: target.countryId ?? null,
+        continentId: target.continentId ?? null,
       }
-
-      const siteRepo = AppDataSource.getRepository(Site);
-      const site = await siteRepo.findOne({ where: { id: effectiveSiteId } });
-      if (!site) {
-        res.status(400).json({ error: 'siteId does not match any existing site' });
-        return;
-      }
-      resolvedSiteId = site.id;
+    );
+    if (!assignment.ok) {
+      res.status(400).json({ error: assignment.error });
+      return;
     }
 
-    await adminUserRepo.update({ id: userId }, { roleId: role.id, siteId: resolvedSiteId });
+    await adminUserRepo.update(
+      { id: userId },
+      {
+        roleId: role.id,
+        siteId: assignment.value.siteId,
+        countryId: assignment.value.countryId,
+        continentId: assignment.value.continentId,
+      }
+    );
 
-    res.json({ id: userId, role: roleName, siteId: resolvedSiteId });
+    res.json({ id: userId, role: roleName, ...assignment.value });
   } catch (err) {
     next(err);
   }
