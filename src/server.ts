@@ -25,7 +25,7 @@ async function main(): Promise<void> {
 
   const app = createApp();
 
-  app.listen(env.port, () => {
+  app.listen(env.port, env.host, () => {
     console.log(`[startup] BCC disciples backend listening on port ${env.port}`);
   });
 }
